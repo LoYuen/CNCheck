@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# 离线解析与结论聚合测试，不联网。
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+# shellcheck disable=SC1091
+source ./check.sh
+
+PASS=0; FAIL=0
+check() {
+  local name="$1" want="$2" got="$3"
+  if [ "$want" = "$got" ]; then
+    PASS=$((PASS + 1))
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL %s: want=[%s] got=[%s]\n' "$name" "$want" "$got"
+  fi
+}
+
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+
+# Google 提取
+printf '<html>"GL":"SG" ... "contentRegion":"SG" "contentRegion":"SG"</html>' > "$T/yt1"
+check "google contentRegion" "SG" "$(google_region_from_file "$T/yt1")"
+printf '<html>"GL":"CN"</html>' > "$T/yt2"
+check "google GL fallback" "CN" "$(google_region_from_file "$T/yt2")"
+printf '<html>redirect www.google.cn/maps</html>' > "$T/yt3"
+check "google.cn marker" "CN" "$(google_region_from_file "$T/yt3")"
+printf '<html>no fields</html>' > "$T/yt4"
+check "google empty" "" "$(google_region_from_file "$T/yt4")"
+# contentRegion 优先于 google.cn 字样
+printf '<html>"contentRegion":"US" www.google.cn</html>' > "$T/yt5"
+check "google region wins" "US" "$(google_region_from_file "$T/yt5")"
+
+# Instagram 提取
+printf '["PolarisSiteData",[],{"country_code":"CN","device_id":"x"},7365]' > "$T/ig1"
+check "ig CN" "CN" "$(ig_region_from_file "$T/ig1")"
+printf '["PolarisSiteData",[],{"country_code":null}]' > "$T/ig2"
+check "ig null" "" "$(ig_region_from_file "$T/ig2")"
+printf '{"country_code":"US"} no polaris here' > "$T/ig3"
+check "ig needs Polaris" "" "$(ig_region_from_file "$T/ig3")"
+
+# Meta 法律页重定向
+printf 'HTTP/2 302\r\nlocation: https://www.meta.com/cn/legal/\r\n\r\n' > "$T/h1"
+check "legal cn" "CN" "$(legal_region_from_headers "$T/h1")"
+printf 'HTTP/2 302\r\nLocation: https://www.meta.com/sg/legal/\r\n' > "$T/h2"
+check "legal sg" "SG" "$(legal_region_from_headers "$T/h2")"
+printf 'HTTP/2 302\r\nLocation: https://www.meta.com/en-gb/legal/\r\n' > "$T/h3"
+check "legal en-gb" "GB" "$(legal_region_from_headers "$T/h3")"
+printf 'HTTP/2 302\r\nLocation: https://www.meta.com/zh-cn/legal/\r\n' > "$T/h4"
+check "legal zh-cn" "CN" "$(legal_region_from_headers "$T/h4")"
+printf 'HTTP/2 200\r\ncontent-type: text/html\r\n' > "$T/h5"
+check "legal 200 no signal" "" "$(legal_region_from_headers "$T/h5")"
+printf 'HTTP/1.1 200 Connection Established\r\n\r\nHTTP/2 302\r\nLocation: https://www.meta.com/jp/legal/\r\n' > "$T/h6"
+check "legal after proxy CONNECT" "JP" "$(legal_region_from_headers "$T/h6")"
+check "http code after CONNECT" "302" "$(http_code_from_headers "$T/h6")"
+
+# Google 聚合
+check "g direct CN" "cn|CN|direct" "$(assess_google CN US attempted)"
+check "g direct ok, local masked" "ok|US|direct" "$(assess_google US CN attempted)"
+check "g direct fail, local CN" "cn|CN|local" "$(assess_google '' CN attempted)"
+check "g direct fail, local ok = unknown" "unknown|US|local" "$(assess_google '' US attempted)"
+check "g proxy ok" "ok|US|proxy" "$(assess_google '' US proxy)"
+check "g localonly ok" "ok|SG|local" "$(assess_google '' SG localonly)"
+check "g all fail" "unknown||none" "$(assess_google '' '' attempted)"
+
+# Meta 聚合
+check "m ig direct CN" "cn|CN|direct" "$(assess_meta CN SG US US attempted)"
+check "m legal direct CN" "cn|CN|direct" "$(assess_meta US CN US US attempted)"
+check "m direct ok" "ok|SG|direct" "$(assess_meta SG SG CN CN attempted)"
+check "m legal only direct" "ok|JP|direct" "$(assess_meta '' JP '' '' attempted)"
+check "m direct fail, local CN" "cn|CN|local" "$(assess_meta '' '' CN '' attempted)"
+check "m direct fail, local ok = unknown" "unknown|US|local" "$(assess_meta '' '' US US attempted)"
+check "m proxy CN" "cn|CN|local" "$(assess_meta '' '' CN US proxy)"
+check "m all fail" "unknown||none" "$(assess_meta '' '' '' '' attempted)"
+
+printf '%s passed, %s failed\n' "$PASS" "$FAIL"
+[ "$FAIL" = "0" ]
