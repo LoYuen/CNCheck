@@ -32,6 +32,14 @@ check "google empty" "" "$(google_region_from_file "$T/yt4")"
 printf '<html>"contentRegion":"US" www.google.cn</html>' > "$T/yt5"
 check "google region wins" "US" "$(google_region_from_file "$T/yt5")"
 
+# Google 欧盟同意墙跳转 gl 参数
+printf 'HTTP/2 302\r\nlocation: https://consent.youtube.com/m?continue=https%%3A%%2F%%2Fwww.youtube.com%%2Fpremium%%3Fcbrd%%3D1&gl=AT&m=0&pc=yt&hl=en\r\n' > "$T/gh1"
+check "google consent gl" "AT" "$(google_region_from_headers "$T/gh1")"
+printf 'HTTP/2 302\r\nlocation: https://www.youtube.com/premium?gl=CN\r\n' > "$T/gh2"
+check "google non-consent location ignored" "" "$(google_region_from_headers "$T/gh2")"
+printf 'HTTP/2 200\r\n' > "$T/gh3"
+check "google no redirect" "" "$(google_region_from_headers "$T/gh3")"
+
 # Instagram 提取
 printf '["PolarisSiteData",[],{"country_code":"CN","device_id":"x"},7365]' > "$T/ig1"
 check "ig CN" "CN" "$(ig_region_from_file "$T/ig1")"
