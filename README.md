@@ -44,6 +44,9 @@ IPv4 出口 203.0.113.10 (Cloudflare: SG)
 - 请求头固定 `Accept-Language: en-US`。带 `zh` 时 `meta.com` 会按语言偏好
   直接跳 `/cn/`，那不是 IP 判定，必须排除。
 - 法律页返回 200 无跳转时视为无信号（默认地区页），不猜地区。
+- 欧盟出口访问 YouTube 会被同意墙 302 到 `consent.youtube.com`，
+  脚本带 `SOCS` 同意 Cookie 放行；仍被跳转时，读跳转参数 `gl=XX`
+  作为 Google 的判定地区。
 - 页面只读前 384KB（判定字段都在这个范围内），全部探针并行，
   双栈机器一般 2–3 秒出结果。
 

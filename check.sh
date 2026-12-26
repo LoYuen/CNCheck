@@ -19,7 +19,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 BODY_CAP=393216          # 页面只读前 384KB，判定字段都在这个范围内
 TIMEOUT=6
@@ -73,6 +73,14 @@ google_region_from_file() {
 }
 
 # Instagram 首屏：只认 PolarisSiteData 里的 country_code
+# 欧盟出口会被 302 到 consent.youtube.com，跳转参数 gl=XX 就是 Google 判定的地区
+google_region_from_headers() {
+  local f="$1" v
+  v=$(grep -i '^location:.*consent\.youtube\.com' "$f" 2>/dev/null | tail -1 \
+      | sed -n 's/.*[?&]gl=\([A-Za-z][A-Za-z]\).*/\1/p' | tr 'a-z' 'A-Z')
+  printf '%s' "$v"
+}
+
 ig_region_from_file() {
   local f="$1" v
   v=$(grep -o 'PolarisSiteData.\{0,80\}"country_code":"[A-Za-z][A-Za-z]"' "$f" 2>/dev/null \
@@ -192,8 +200,9 @@ fetch() {
   fi
   case "$kind" in
     google)
+      # SOCS 是欧盟同意墙的放行 Cookie，只带旧 CONSENT 会被 302 到 consent.youtube.com
       args+=(-H "Accept-Language: en"
-             -b "CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1")
+             -b "SOCS=CAISHAgBEhJnd3NfMjAyNDAxMDEtMF9SQzEaAmVuIAEaBgiA_LyaBg; CONSENT=YES+cb.20220301-11-p0.en+FX+700; GPS=1")
       ;;
     ig|legal)
       args+=(-H "Accept-Language: en-US,en;q=0.9"
@@ -237,7 +246,12 @@ probe_url() {
 
 extract_region() {
   case "$1" in
-    google) google_region_from_file "$2" ;;
+    google)
+      local v
+      v=$(google_region_from_file "$2")
+      [ -z "$v" ] && v=$(google_region_from_headers "$3")
+      printf '%s' "$v"
+      ;;
     ig)     ig_region_from_file "$2" ;;
     legal)  legal_region_from_headers "$3" ;;
     trace)  sed -n 's/^loc=//p' "$2" 2>/dev/null | head -1 ;;
