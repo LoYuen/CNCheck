@@ -12,7 +12,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh
 Example output:
 
 ```
-Google / Meta CN-region check v1.1.1
+Google / Meta CN-region check v1.1.2
 
 IPv4 exit 203.0.*.* (Cloudflare: SG)
   Google  ✓ not CN · SG  direct SG / local SG
@@ -100,4 +100,5 @@ Safe to drop into a monitoring script.
 
 ```bash
 bash tests/parse-test.sh   # offline parsing and verdict tests, no network
+bash tests/mock-test.sh    # fake-curl scenario tests, no network
 ```

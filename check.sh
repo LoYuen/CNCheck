@@ -19,7 +19,7 @@
 
 set -uo pipefail
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 BODY_CAP=393216          # 页面只读前 384KB，判定字段都在这个范围内
 TIMEOUT=6
@@ -35,6 +35,15 @@ START_TS=""
 
 t() { if [ "$LANG_MODE" = "en" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
 
+# zh-CN / zh_CN / en-US 这类写法都认，归一成 zh / en；认不出原样返回
+normalize_lang() {
+  case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
+    zh*) printf 'zh' ;;
+    en*) printf 'en' ;;
+    *)   printf '%s' "$1" ;;
+  esac
+}
+
 usage() {
   if [ "$LANG_MODE" = "en" ]; then
     cat <<'EOF'
@@ -49,7 +58,8 @@ Usage:
   bash check.sh -j           JSON output
   bash check.sh --lang en    output language: zh or en (default: from $LANG)
   bash check.sh --full-ip    show the full exit IP (masked by default)
-  bash check.sh --timeout 8  per-request timeout in seconds (default 6)
+  bash check.sh --timeout 8  per-request timeout in seconds (default 6, max 60)
+  bash check.sh --version    print version
   bash check.sh -h           this help
 
 Exit codes: 0 neither is CN; 1 at least one is CN; 2 something could not be
@@ -68,7 +78,8 @@ cn-check.sh - Google / Meta 送中秒测
   bash check.sh -j           输出 JSON
   bash check.sh --lang en    输出语言 zh / en（默认按 $LANG）
   bash check.sh --full-ip    显示完整出口 IP（默认打码后半段）
-  bash check.sh --timeout 8  单个请求超时秒数（默认 6）
+  bash check.sh --timeout 8  单个请求超时秒数（默认 6，最大 60）
+  bash check.sh --version    显示版本号
   bash check.sh -h           显示本帮助
 
 退出码：0 两家都未送中；1 至少一家送中；2 有项目测不出且无人送中；64 参数错误。
@@ -89,11 +100,11 @@ now_ts() {
 # YouTube Premium 页：contentRegion 为主，GL 兜底，google.cn 跳转判 CN
 google_region_from_file() {
   local f="$1" v
-  v=$(grep -o '"contentRegion":"[A-Z][A-Z]"' "$f" 2>/dev/null | head -1 | sed 's/.*:"//; s/"$//')
+  v=$(grep -a -o '"contentRegion":"[A-Z][A-Z]"' "$f" 2>/dev/null | head -1 | sed 's/.*:"//; s/"$//')
   if [ -z "$v" ]; then
-    v=$(grep -o '"GL":"[A-Z][A-Z]"' "$f" 2>/dev/null | head -1 | sed 's/.*:"//; s/"$//')
+    v=$(grep -a -o '"GL":"[A-Z][A-Z]"' "$f" 2>/dev/null | head -1 | sed 's/.*:"//; s/"$//')
   fi
-  if [ -z "$v" ] && grep -q 'www\.google\.cn' "$f" 2>/dev/null; then
+  if [ -z "$v" ] && grep -a -q 'www\.google\.cn' "$f" 2>/dev/null; then
     v="CN"
   fi
   printf '%s' "$v"
@@ -103,14 +114,14 @@ google_region_from_file() {
 # 欧盟出口会被 302 到 consent.youtube.com，跳转参数 gl=XX 就是 Google 判定的地区
 google_region_from_headers() {
   local f="$1" v
-  v=$(grep -i '^location:.*consent\.youtube\.com' "$f" 2>/dev/null | tail -1 \
+  v=$(grep -a -i '^location:.*consent\.youtube\.com' "$f" 2>/dev/null | tail -1 \
       | sed -n 's/.*[?&]gl=\([A-Za-z][A-Za-z]\).*/\1/p' | tr 'a-z' 'A-Z')
   printf '%s' "$v"
 }
 
 ig_region_from_file() {
   local f="$1" v
-  v=$(grep -o 'PolarisSiteData.\{0,80\}"country_code":"[A-Za-z][A-Za-z]"' "$f" 2>/dev/null \
+  v=$(grep -a -o 'PolarisSiteData.\{0,80\}"country_code":"[A-Za-z][A-Za-z]"' "$f" 2>/dev/null \
       | head -1 | sed 's/.*:"//; s/"$//' | tr 'a-z' 'A-Z')
   printf '%s' "$v"
 }
@@ -119,11 +130,13 @@ ig_region_from_file() {
 # 单段取该段，两段式语言-地区取地区段。200 无跳转 = 无信号（默认地区页）。
 legal_region_from_headers() {
   local f="$1" loc seg v=""
-  loc=$(grep -i '^location:' "$f" 2>/dev/null | tail -1 | tr -d '\r' \
+  loc=$(grep -a -i '^location:' "$f" 2>/dev/null | tail -1 | tr -d '\r' \
         | sed 's/^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*//; s/[[:space:]]*$//')
-  seg=$(printf '%s' "$loc" | sed -n 's#^https://www\.meta\.com/\([^/]*\)/.*#\1#p')
+  local loc_l
+  loc_l=$(printf '%s' "$loc" | tr 'A-Z' 'a-z')
+  seg=$(printf '%s' "$loc_l" | sed -n 's#^https://\(www\.\)\{0,1\}meta\.com/\([^/]*\)/.*#\2#p')
   if [ -z "$seg" ]; then
-    seg=$(printf '%s' "$loc" | sed -n 's#^/\([^/]*\)/.*#\1#p')
+    seg=$(printf '%s' "$loc_l" | sed -n 's#^/\([^/]*\)/.*#\1#p')
   fi
   case "$seg" in
     [a-z][a-z]) v="$seg" ;;
@@ -133,13 +146,13 @@ legal_region_from_headers() {
 }
 
 http_code_from_headers() {
-  grep -i '^http/' "$1" 2>/dev/null | tail -1 | tr -d '\r' | awk '{print $2}'
+  grep -a -i '^http/' "$1" 2>/dev/null | tail -1 | tr -d '\r' | awk '{print $2}'
 }
 
 # YouTube 认不出 IP 地区时 contentRegion 默认填 US，同时页面会说 Premium 不可用；
 # US 有 Premium，所以「US + 不可用」里的 US 是默认值，不是判定。
 google_premium_unavailable() {
-  grep -qi 'Premium is not available in your country' "$1" 2>/dev/null && printf '1' || printf '0'
+  grep -a -qi 'Premium is not available in your country' "$1" 2>/dev/null && printf '1' || printf '0'
 }
 
 # region / Cloudflare 判定 / Premium 不可用标记 -> US 是否疑似页面默认值
@@ -216,7 +229,9 @@ assess_meta() {
 
 valid_timeout() {
   case "$1" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$1" -gt 0 ] 2>/dev/null
+  local v
+  v=$(printf '%s' "$1" | sed 's/^0*//')
+  [ -n "$v" ] && [ "${#v}" -le 2 ] && [ "$v" -le 60 ]
 }
 
 # ---------- 网络层 ----------
@@ -452,8 +467,8 @@ main() {
   # 先扫一遍 --lang，这样 -h 放在它前面也能按指定语言显示
   local _prev=""
   for _a in "$@"; do
-    case "$_prev" in --lang) LANG_MODE="$_a" ;; esac
-    case "$_a" in --lang=*) LANG_MODE="${_a#--lang=}" ;; esac
+    case "$_prev" in --lang) LANG_MODE=$(normalize_lang "$_a") ;; esac
+    case "$_a" in --lang=*) LANG_MODE=$(normalize_lang "${_a#--lang=}") ;; esac
     _prev="$_a"
   done
   while [ $# -gt 0 ]; do
@@ -462,14 +477,17 @@ main() {
       -6) FAMILY=6 ;;
       -x|--proxy)
         [ $# -ge 2 ] || { echo "$(t "错误：$1 需要带代理地址" "error: $1 needs a proxy URL")" >&2; exit 64; }
-        PROXY="$2"; shift ;;
-      --proxy=*) PROXY="${1#--proxy=}" ;;
+        PROXY="$2"; shift
+        [ -n "$PROXY" ] || { echo "$(t '错误：-x 需要带代理地址' 'error: -x needs a proxy URL')" >&2; exit 64; } ;;
+      --proxy=*)
+        PROXY="${1#--proxy=}"
+        [ -n "$PROXY" ] || { echo "$(t '错误：--proxy 需要带代理地址' 'error: --proxy needs a proxy URL')" >&2; exit 64; } ;;
       -N|--local-only) LOCAL_ONLY=1 ;;
       --full-ip) FULL_IP=1 ;;
       --lang)
         [ $# -ge 2 ] || { echo "错误：--lang 需要 zh 或 en / --lang needs zh or en" >&2; exit 64; }
-        LANG_MODE="$2"; shift ;;
-      --lang=*) LANG_MODE="${1#--lang=}" ;;
+        LANG_MODE=$(normalize_lang "$2"); shift ;;
+      --lang=*) LANG_MODE=$(normalize_lang "${1#--lang=}") ;;
       -j|--json) JSON=1 ;;
       --timeout)
         [ $# -ge 2 ] || { echo "$(t '错误：--timeout 需要带秒数' 'error: --timeout needs seconds')" >&2; exit 64; }
@@ -486,7 +504,7 @@ main() {
     *) echo "错误：--lang 只能是 zh 或 en / --lang must be zh or en" >&2; exit 64 ;;
   esac
   if ! valid_timeout "$TIMEOUT"; then
-    echo "$(t '错误：--timeout 必须是正整数秒' 'error: --timeout must be a positive integer')" >&2; exit 64
+    echo "$(t '错误：--timeout 必须是 1–60 的整数秒' 'error: --timeout must be an integer from 1 to 60')" >&2; exit 64
   fi
   if ! command -v curl >/dev/null 2>&1; then
     echo "$(t '错误：需要 curl' 'error: curl is required')" >&2; exit 2
@@ -657,14 +675,14 @@ main() {
     printf '  Google  %s  %s%s%s\n' "$g_line" "$C_DIM" "$g_detail" "$C_OFF"
     printf '  Meta    %s  %s%s%s\n' "$m_line" "$C_DIM" "$m_detail" "$C_OFF"
     if [ -n "$dns_note" ]; then
-      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" "$dns_note" "$C_OFF"
+      printf '  %s%s%s%s\n' "$C_YELLOW" "$(t '提示：' 'note: ')" "$dns_note" "$C_OFF"
     fi
     if [ "$g_state" = "unknown" ] && [ "$g_basis" = "local" ] && [ -n "$g_region" ]; then
-      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" \
+      printf '  %s%s%s%s\n' "$C_YELLOW" "$(t '提示：' 'note: ')" \
         "$(printf "$(t 'Google 直连没测出，本地显示 %s 可能是 DNS 解锁掩盖，不能确认本机 IP 未送中' 'Google direct probe failed; local %s may be a DNS-unlock exit, so this IP is not confirmed clean')" "$g_region")" "$C_OFF"
     fi
     if [ "$m_state" = "unknown" ] && [ "$m_basis" = "local" ] && [ -n "$m_region" ]; then
-      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" \
+      printf '  %s%s%s%s\n' "$C_YELLOW" "$(t '提示：' 'note: ')" \
         "$(printf "$(t 'Meta 直连没测出，本地显示 %s 可能是 DNS 解锁掩盖，不能确认本机 IP 未送中' 'Meta direct probe failed; local %s may be a DNS-unlock exit, so this IP is not confirmed clean')" "$m_region")" "$C_OFF"
     fi
     if [ "$g_state" = "ok" ] && [ "$g_default_suspected" = "1" ]; then
@@ -674,10 +692,10 @@ main() {
       else
         g_us_note=$(printf "$(t 'YouTube 显示 US 与 Cloudflare 判定 %s 不一致，US 可能是页面默认地区；没显示 CN，所以未送中，但别把 US 当判定地区' 'YouTube shows US but Cloudflare places this IP in %s; US may be the page default. It is not CN, but do not treat US as the detected region')" "$cf_loc")
       fi
-      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" "$g_us_note" "$C_OFF"
+      printf '  %s%s%s%s\n' "$C_YELLOW" "$(t '提示：' 'note: ')" "$g_us_note" "$C_OFF"
     fi
     if [ "$m_inconsistent" = "1" ]; then
-      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" \
+      printf '  %s%s%s%s\n' "$C_YELLOW" "$(t '提示：' 'note: ')" \
         "$(t 'Meta 两个探针地区不一致（见明细），结论按任一判 CN 即送中' 'the two Meta probes disagree on region (see detail); verdict treats any CN as CN')" "$C_OFF"
     fi
   done
