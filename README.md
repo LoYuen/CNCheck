@@ -11,7 +11,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh
 输出示例：
 
 ```
-Google / Meta 送中秒测 v1.1.0
+Google / Meta 送中秒测 v1.1.1
 
 IPv4 出口 203.0.*.* (Cloudflare: SG)
   Google  ✓ 未送中 · SG  直连 SG / 本地 SG

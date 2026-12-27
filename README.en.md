@@ -12,11 +12,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh
 Example output:
 
 ```
-Google / Meta CN-region check v1.1.0
+Google / Meta CN-region check v1.1.1
 
 IPv4 exit 203.0.*.* (Cloudflare: SG)
   Google  ✓ not CN · SG  direct SG / local SG
-  Meta    ✗ CN · CN  direct IG CN · legal CN / local IG CN · legal CN
+  Meta    ✗ CN  direct IG CN · legal CN / local IG CN · legal CN
 
 Verdict: at least one of Google / Meta judges this IP as CN (took 1.8s)
 ```
