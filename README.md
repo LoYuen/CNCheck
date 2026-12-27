@@ -1,5 +1,7 @@
 # CNCheck · Google / Meta 送中秒测
 
+[English](README.en.md)
+
 一行命令，几秒判断当前出口 IP 有没有被 Google、Meta 判成中国大陆（CN，俗称「送中」）。
 
 ```bash
@@ -9,9 +11,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh
 输出示例：
 
 ```
-Google / Meta 送中秒测
+Google / Meta 送中秒测 v1.1.0
 
-IPv4 出口 203.0.113.10 (Cloudflare: SG)
+IPv4 出口 203.0.*.* (Cloudflare: SG)
   Google  ✓ 未送中 · SG  直连 SG / 本地 SG
   Meta    ✗ 送中 · CN  直连 IG CN · 法律页 CN / 本地 IG CN · 法律页 CN
 
@@ -47,8 +49,12 @@ IPv4 出口 203.0.113.10 (Cloudflare: SG)
 - 欧盟出口访问 YouTube 会被同意墙 302 到 `consent.youtube.com`，
   脚本带 `SOCS` 同意 Cookie 放行；仍被跳转时，读跳转参数 `gl=XX`
   作为 Google 的判定地区。
+- YouTube 认不出 IP 地区时页面默认填 US。显示 US 但 Cloudflare 判定在
+  别处（或页面说 Premium 不可用）时，脚本会提示 US 可能是默认值，
+  不要当判定地区；没显示 CN 仍是未送中。
+- Meta 两个探针地区不一致时输出会明说，结论按任一判 CN 即送中。
 - 页面只读前 384KB（判定字段都在这个范围内），全部探针并行，
-  双栈机器一般 2–3 秒出结果。
+  测不出的探针自动重试一次，双栈机器一般 2–3 秒出结果。
 
 双通道对照的思路参考了 [r1cebucket/utils](https://github.com/r1cebucket/utils)
 的 locate 脚本，本脚本为独立实现。
@@ -68,6 +74,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh
 bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh) -N
 # JSON 输出
 bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh) -j
+# 英文输出（默认按 $LANG 自动选）
+bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh) --lang en
+# 显示完整出口 IP（默认打码后半段，贴截图不泄露）
+bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh) --full-ip
 # 单个请求超时秒数（默认 6）
 bash <(curl -fsSL https://raw.githubusercontent.com/LoYuen/CNCheck/main/check.sh) --timeout 8
 ```

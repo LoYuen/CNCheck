@@ -19,7 +19,7 @@
 
 set -uo pipefail
 
-VERSION="1.0.1"
+VERSION="1.1.0"
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 BODY_CAP=393216          # 页面只读前 384KB，判定字段都在这个范围内
 TIMEOUT=6
@@ -28,11 +28,35 @@ FAMILY=""                # 空=自动，4，6
 PROXY=""
 JSON=0
 LOCAL_ONLY=0
+FULL_IP=0
+case "${LANG:-}" in en*) LANG_MODE="en" ;; *) LANG_MODE="zh" ;; esac
 TMPD=""
 START_TS=""
 
+t() { if [ "$LANG_MODE" = "en" ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+
 usage() {
-  cat <<'EOF'
+  if [ "$LANG_MODE" = "en" ]; then
+    cat <<'EOF'
+cn-check.sh - Is this exit IP judged as mainland China (CN) by Google / Meta?
+
+Usage:
+  bash check.sh              IPv4, plus IPv6 when a public IPv6 exit exists
+  bash check.sh -4           IPv4 only
+  bash check.sh -6           IPv6 only
+  bash check.sh -x URL       test a proxy exit (e.g. -x socks5h://127.0.0.1:1080)
+  bash check.sh -N           local DNS channel only, no DoH direct comparison
+  bash check.sh -j           JSON output
+  bash check.sh --lang en    output language: zh or en (default: from $LANG)
+  bash check.sh --full-ip    show the full exit IP (masked by default)
+  bash check.sh --timeout 8  per-request timeout in seconds (default 6)
+  bash check.sh -h           this help
+
+Exit codes: 0 neither is CN; 1 at least one is CN; 2 something could not be
+determined and nothing is CN; 64 bad arguments.
+EOF
+  else
+    cat <<'EOF'
 cn-check.sh - Google / Meta 送中秒测
 
 用法：
@@ -42,11 +66,14 @@ cn-check.sh - Google / Meta 送中秒测
   bash check.sh -x URL       经代理测（例：-x socks5h://127.0.0.1:1080）
   bash check.sh -N           只测本地 DNS 通道，不做 DoH 直连对照
   bash check.sh -j           输出 JSON
+  bash check.sh --lang en    输出语言 zh / en（默认按 $LANG）
+  bash check.sh --full-ip    显示完整出口 IP（默认打码后半段）
   bash check.sh --timeout 8  单个请求超时秒数（默认 6）
   bash check.sh -h           显示本帮助
 
 退出码：0 两家都未送中；1 至少一家送中；2 有项目测不出且无人送中；64 参数错误。
 EOF
+  fi
 }
 
 now_ts() {
@@ -107,6 +134,37 @@ legal_region_from_headers() {
 
 http_code_from_headers() {
   grep -i '^http/' "$1" 2>/dev/null | tail -1 | tr -d '\r' | awk '{print $2}'
+}
+
+# YouTube 认不出 IP 地区时 contentRegion 默认填 US，同时页面会说 Premium 不可用；
+# US 有 Premium，所以「US + 不可用」里的 US 是默认值，不是判定。
+google_premium_unavailable() {
+  grep -qi 'Premium is not available in your country' "$1" 2>/dev/null && printf '1' || printf '0'
+}
+
+# region / Cloudflare 判定 / Premium 不可用标记 -> US 是否疑似页面默认值
+google_default_suspected() {
+  if [ "$1" = "US" ] && { [ "$3" = "1" ] || { [ -n "$2" ] && [ "$2" != "US" ]; }; }; then
+    printf '1'
+  else
+    printf '0'
+  fi
+}
+
+meta_probes_inconsistent() {
+  if [ -n "$1" ] && [ -n "$2" ] && [ "$1" != "$2" ]; then printf '1'; else printf '0'; fi
+}
+
+# 默认只露前半段，贴截图不泄露完整出口 IP；--full-ip 显示完整
+mask_ip() {
+  case "$1" in
+    *.*.*.*) printf '%s.*.*' "$(printf '%s' "$1" | cut -d. -f1-2)" ;;
+    *:*)
+      local head
+      head=$(printf '%s' "$1" | cut -d: -f1-2)
+      printf '%s::*' "$head" ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
 # ---------- 结论聚合（纯函数） ----------
@@ -173,14 +231,14 @@ doh_endpoints() {
 
 curl_error_text() {
   case "$1" in
-    6)  printf 'DNS 解析失败' ;;
-    7)  printf '连接失败' ;;
-    28) printf '连接超时' ;;
-    35|60) printf 'TLS 握手失败' ;;
-    47) printf '重定向过多' ;;
-    56) printf '连接被重置' ;;
-    97) printf '代理错误' ;;
-    *)  printf '请求失败 (curl %s)' "$1" ;;
+    6)  t 'DNS 解析失败' 'DNS lookup failed' ;;
+    7)  t '连接失败' 'connect failed' ;;
+    28) t '连接超时' 'timed out' ;;
+    35|60) t 'TLS 握手失败' 'TLS handshake failed' ;;
+    47) t '重定向过多' 'too many redirects' ;;
+    56) t '连接被重置' 'connection reset' ;;
+    97) t '代理错误' 'proxy error' ;;
+    *)  printf '%s (curl %s)' "$(t '请求失败' 'request failed')" "$1" ;;
   esac
 }
 
@@ -258,63 +316,88 @@ extract_region() {
   esac
 }
 
-# 跑一个探针，结果写 $TMPD/<fam>-<channel>-<kind>.result
-run_probe() {
-  local fam="$1" channel="$2" kind="$3"
-  local base="$TMPD/$fam-$channel-$kind"
-  local url region="" http="" err="" rc=0 doh
+# 单次尝试，结果放全局 P_REGION / P_RC / P_HTTP
+probe_attempt() {
+  local fam="$1" channel="$2" kind="$3" base="$4"
+  local url doh
   url=$(probe_url "$kind" "$fam")
+  P_REGION=""; P_RC=0; P_HTTP=""
 
-  if [ "$channel" = "direct" ]; then
-    # 直连通道：主 DoH 失败再换备用 DoH，只在失败时多花时间
-    while IFS= read -r doh; do
-      fetch "$fam" "$channel" "$kind" "$url" "$base.body" "$base.hdr" "$doh"
-      rc=$?
-      region=$(extract_region "$kind" "$base.body" "$base.hdr")
-      [ -n "$region" ] && break
-      [ "$rc" = "0" ] && break
-    done <<EOF
-$(doh_endpoints "$fam")
-EOF
-  else
-    fetch "$fam" "$channel" "$kind" "$url" "$base.body" "$base.hdr"
-    rc=$?
-    region=$(extract_region "$kind" "$base.body" "$base.hdr")
-    # 判定字段不在前 384KB 内时整页重抓一次
-    if [ -z "$region" ] && [ "$rc" = "0" ] && [ "$kind" != "legal" ] && [ "$kind" != "trace" ] \
+  local doh_list=""
+  if [ "$channel" = "direct" ]; then doh_list=$(doh_endpoints "$fam"); else doh_list=""; fi
+  local first=1
+  while IFS= read -r doh || [ "$first" = "1" ]; do
+    first=0
+    fetch "$fam" "$channel" "$kind" "$url" "$base.body" "$base.hdr" "$doh"
+    P_RC=$?
+    P_REGION=$(extract_region "$kind" "$base.body" "$base.hdr")
+    # 判定字段不在前 384KB 内时整页重抓一次，两条通道都做
+    if [ -z "$P_REGION" ] && [ "$P_RC" = "0" ] && [ "$kind" != "legal" ] && [ "$kind" != "trace" ] \
        && [ "$(wc -c < "$base.body" | tr -d ' ')" = "$BODY_CAP" ]; then
       local save_cap=$BODY_CAP
       BODY_CAP=4194304
-      fetch "$fam" "$channel" "$kind" "$url" "$base.body" "$base.hdr"
-      rc=$?
+      fetch "$fam" "$channel" "$kind" "$url" "$base.body" "$base.hdr" "$doh"
+      P_RC=$?
       BODY_CAP=$save_cap
-      region=$(extract_region "$kind" "$base.body" "$base.hdr")
+      P_REGION=$(extract_region "$kind" "$base.body" "$base.hdr")
+    fi
+    [ -n "$P_REGION" ] && break
+    # 页面拿到了但没字段，换 DoH 也是同一页面，不再试；网络失败才换备用 DoH
+    [ "$P_RC" = "0" ] && break
+    [ "$channel" != "direct" ] && break
+  done <<EOF
+$doh_list
+EOF
+  P_HTTP=$(http_code_from_headers "$base.hdr")
+}
+
+# 跑一个探针，结果写 $TMPD/<fam>-<channel>-<kind>.result
+# 测不出时自动重试一次（限流/偶发超时），法律页 200 无跳转是有效无信号，不重试
+run_probe() {
+  local fam="$1" channel="$2" kind="$3"
+  local base="$TMPD/$fam-$channel-$kind"
+  local region http err="" rc
+
+  probe_attempt "$fam" "$channel" "$kind" "$base"
+  region="$P_REGION"; rc="$P_RC"; http="$P_HTTP"
+  if [ -z "$region" ] && ! { [ "$kind" = "legal" ] && [ "$http" = "200" ]; }; then
+    sleep 1
+    probe_attempt "$fam" "$channel" "$kind" "$base"
+    if [ -n "$P_REGION" ] || [ "$rc" != "0" ]; then
+      region="$P_REGION"; rc="$P_RC"; http="$P_HTTP"
     fi
   fi
 
-  http=$(http_code_from_headers "$base.hdr")
   if [ -z "$region" ]; then
     if [ "$rc" != "0" ]; then
       err=$(curl_error_text "$rc")
     elif [ "$http" = "403" ]; then
-      err="被拒绝 (403)"
+      err="$(t '被拒绝' 'rejected') (403)"
     elif [ "$http" = "429" ]; then
-      err="被限流 (429)"
+      err="$(t '被限流' 'rate limited') (429)"
     elif [ "$kind" = "legal" ] && [ "$http" = "200" ]; then
-      err="无跳转信号"
+      err=$(t '无跳转信号' 'no redirect signal')
     elif [ -n "$http" ] && [ "$http" != "200" ] && [ "$http" != "302" ]; then
       err="HTTP $http"
     else
-      err="页面无判定字段"
+      err=$(t '页面无判定字段' 'no region field in page')
     fi
   fi
 
   {
-    printf 'region=%s\n' "$region"
-    printf 'http=%s\n' "$http"
-    printf 'error=%s\n' "$err"
+    printf 'region=%s
+' "$region"
+    printf 'http=%s
+' "$http"
+    printf 'error=%s
+' "$err"
+    if [ "$kind" = "google" ]; then
+      printf 'premium_unavailable=%s
+' "$(google_premium_unavailable "$base.body")"
+    fi
     if [ "$kind" = "trace" ]; then
-      printf 'ip=%s\n' "$(sed -n 's/^ip=//p' "$base.body" 2>/dev/null | head -1)"
+      printf 'ip=%s
+' "$(sed -n 's/^ip=//p' "$base.body" 2>/dev/null | head -1)"
     fi
   } > "$base.result"
 }
@@ -356,7 +439,7 @@ probe_detail() {
   if [ -n "$region" ]; then
     printf '%s %s' "$4" "$region"
   else
-    printf '%s %s' "$4" "${err:-失败}"
+    printf '%s %s' "$4" "${err:-$(t '失败' 'failed')}"
   fi
 }
 
@@ -366,26 +449,35 @@ main() {
       -4) FAMILY=4 ;;
       -6) FAMILY=6 ;;
       -x|--proxy)
-        [ $# -ge 2 ] || { echo "错误：$1 需要带代理地址" >&2; exit 64; }
+        [ $# -ge 2 ] || { echo "$(t "错误：$1 需要带代理地址" "error: $1 needs a proxy URL")" >&2; exit 64; }
         PROXY="$2"; shift ;;
       --proxy=*) PROXY="${1#--proxy=}" ;;
       -N|--local-only) LOCAL_ONLY=1 ;;
+      --full-ip) FULL_IP=1 ;;
+      --lang)
+        [ $# -ge 2 ] || { echo "错误：--lang 需要 zh 或 en / --lang needs zh or en" >&2; exit 64; }
+        LANG_MODE="$2"; shift ;;
+      --lang=*) LANG_MODE="${1#--lang=}" ;;
       -j|--json) JSON=1 ;;
       --timeout)
-        [ $# -ge 2 ] || { echo "错误：--timeout 需要带秒数" >&2; exit 64; }
+        [ $# -ge 2 ] || { echo "$(t '错误：--timeout 需要带秒数' 'error: --timeout needs seconds')" >&2; exit 64; }
         TIMEOUT="$2"; shift ;;
       --timeout=*) TIMEOUT="${1#--timeout=}" ;;
       -h|--help) usage; exit 0 ;;
       --version) echo "cn-check $VERSION"; exit 0 ;;
-      *) echo "错误：未知参数 $1（-h 看用法）" >&2; exit 64 ;;
+      *) echo "$(t "错误：未知参数 $1（-h 看用法）" "error: unknown argument $1 (-h for usage)")" >&2; exit 64 ;;
     esac
     shift
   done
+  case "$LANG_MODE" in
+    zh|en) ;;
+    *) echo "错误：--lang 只能是 zh 或 en / --lang must be zh or en" >&2; exit 64 ;;
+  esac
   case "$TIMEOUT" in
-    ''|*[!0-9]*) echo "错误：--timeout 必须是正整数秒" >&2; exit 64 ;;
+    ''|*[!0-9]*) echo "$(t '错误：--timeout 必须是正整数秒' 'error: --timeout must be a positive integer')" >&2; exit 64 ;;
   esac
   if ! command -v curl >/dev/null 2>&1; then
-    echo "错误：需要 curl" >&2; exit 2
+    echo "$(t '错误：需要 curl' 'error: curl is required')" >&2; exit 2
   fi
 
   local direct_mode="attempted"
@@ -445,7 +537,7 @@ main() {
   local json_families=""
 
   if [ "$JSON" = "0" ]; then
-    printf 'Google / Meta 送中秒测\n'
+    printf '%s v%s\n' "$(t 'Google / Meta 送中秒测' 'Google / Meta CN-region check')" "$VERSION"
   fi
 
   for fam in $families; do
@@ -469,6 +561,19 @@ main() {
     m_state=${m_assess%%|*}; m_basis=${m_assess##*|}
     m_region=$(printf '%s' "$m_assess" | cut -d'|' -f2)
 
+    local g_unavail g_default_suspected m_inconsistent
+    if [ -n "$g_direct" ]; then
+      g_unavail=$(result_field "$fam" direct google premium_unavailable)
+    else
+      g_unavail=$(result_field "$fam" local google premium_unavailable)
+    fi
+    g_default_suspected=$(google_default_suspected "$g_region" "$cf_loc" "${g_unavail:-0}")
+    if [ "$direct_mode" = "attempted" ]; then
+      m_inconsistent=$(meta_probes_inconsistent "$m_ig_d" "$m_legal_d")
+    else
+      m_inconsistent=$(meta_probes_inconsistent "$m_ig_l" "$m_legal_l")
+    fi
+
     [ "$g_state" = "cn" ] || [ "$m_state" = "cn" ] && any_cn=1
     [ "$g_state" = "unknown" ] || [ "$m_state" = "unknown" ] && any_unknown=1
 
@@ -477,61 +582,77 @@ main() {
     if [ "$direct_mode" = "attempted" ]; then
       if { [ -n "$g_direct" ] && [ -n "$g_local" ] && [ "$g_direct" != "$g_local" ]; } \
          || { [ -n "$m_ig_d" ] && [ -n "$m_ig_l" ] && [ "$m_ig_d" != "$m_ig_l" ]; }; then
-        dns_note="本地与直连地区不一致，本地 DNS 可能有解锁/改写，以直连为准"
+        dns_note=$(t '本地与直连地区不一致，本地 DNS 可能有解锁/改写，以直连为准' 'local and direct regions differ; local DNS may be rewritten (DNS unlock), direct result wins')
       fi
     fi
 
     if [ "$JSON" = "1" ]; then
       local fam_json
-      fam_json=$(printf '"ipv%s":{"ip":"%s","cloudflare_loc":"%s","google":{"state":"%s","region":"%s","basis":"%s","direct_region":"%s","local_region":"%s"},"meta":{"state":"%s","region":"%s","basis":"%s","direct_ig_region":"%s","direct_legal_region":"%s","local_ig_region":"%s","local_legal_region":"%s"},"dns_note":"%s"}' \
-        "$fam" "$(json_escape "$ip")" "$(json_escape "$cf_loc")" \
+      local ip_out="$ip"
+      [ "$FULL_IP" = "0" ] && [ -n "$ip" ] && ip_out=$(mask_ip "$ip")
+      fam_json=$(printf '"ipv%s":{"ip":"%s","ip_masked":%s,"cloudflare_loc":"%s","google":{"state":"%s","region":"%s","basis":"%s","direct_region":"%s","local_region":"%s","default_region_suspected":%s,"direct_error":"%s","local_error":"%s"},"meta":{"state":"%s","region":"%s","basis":"%s","direct_ig_region":"%s","direct_legal_region":"%s","local_ig_region":"%s","local_legal_region":"%s","probes_inconsistent":%s},"dns_note":"%s"}' \
+        "$fam" "$(json_escape "$ip_out")" "$([ "$FULL_IP" = "0" ] && printf 'true' || printf 'false')" "$(json_escape "$cf_loc")" \
         "$g_state" "$g_region" "$g_basis" "$g_direct" "$g_local" \
+        "$([ "$g_default_suspected" = "1" ] && printf 'true' || printf 'false')" \
+        "$(json_escape "$(result_field "$fam" direct google error)")" \
+        "$(json_escape "$(result_field "$fam" local google error)")" \
         "$m_state" "$m_region" "$m_basis" "$m_ig_d" "$m_legal_d" "$m_ig_l" "$m_legal_l" \
+        "$([ "$m_inconsistent" = "1" ] && printf 'true' || printf 'false')" \
         "$(json_escape "$dns_note")")
       if [ -n "$json_families" ]; then json_families="$json_families,"; fi
       json_families="$json_families$fam_json"
       continue
     fi
 
-    printf '\nIPv%s 出口 %s%s\n' "$fam" "${ip:-未知}" \
+    local ip_disp="${ip:-$(t '未知' 'unknown')}"
+    [ "$FULL_IP" = "0" ] && [ -n "$ip" ] && ip_disp=$(mask_ip "$ip")
+    printf '\nIPv%s %s %s%s\n' "$fam" "$(t '出口' 'exit')" "$ip_disp" \
       "$([ -n "$cf_loc" ] && printf ' %s(Cloudflare: %s)%s' "$C_DIM" "$cf_loc" "$C_OFF")"
 
     local g_line m_line
     case "$g_state" in
-      cn)      g_line="${C_RED}✗ 送中 · CN${C_OFF}" ;;
-      ok)      g_line="${C_GREEN}✓ 未送中 · $g_region${C_OFF}" ;;
-      *)       g_line="${C_YELLOW}? 无法确认${C_OFF}" ;;
+      cn)      g_line="${C_RED}✗ $(t '送中' 'CN') · CN${C_OFF}" ;;
+      ok)      g_line="${C_GREEN}✓ $(t '未送中' 'not CN') · $g_region${C_OFF}" ;;
+      *)       g_line="${C_YELLOW}? $(t '无法确认' 'unknown')${C_OFF}" ;;
     esac
     case "$m_state" in
-      cn)      m_line="${C_RED}✗ 送中 · CN${C_OFF}" ;;
-      ok)      m_line="${C_GREEN}✓ 未送中 · $m_region${C_OFF}" ;;
-      *)       m_line="${C_YELLOW}? 无法确认${C_OFF}" ;;
+      cn)      m_line="${C_RED}✗ $(t '送中' 'CN') · CN${C_OFF}" ;;
+      ok)      m_line="${C_GREEN}✓ $(t '未送中' 'not CN') · $m_region${C_OFF}" ;;
+      *)       m_line="${C_YELLOW}? $(t '无法确认' 'unknown')${C_OFF}" ;;
     esac
 
     local g_detail m_detail
     if [ "$direct_mode" = "attempted" ]; then
-      g_detail="$(probe_detail "$fam" direct google 直连) / $(probe_detail "$fam" local google 本地)"
-      m_detail="直连 $(probe_detail "$fam" direct ig IG) · $(probe_detail "$fam" direct legal 法律页) / 本地 $(probe_detail "$fam" local ig IG) · $(probe_detail "$fam" local legal 法律页)"
+      g_detail="$(probe_detail "$fam" direct google "$(t '直连' 'direct')") / $(probe_detail "$fam" local google "$(t '本地' 'local')")"
+      m_detail="$(t '直连' 'direct') $(probe_detail "$fam" direct ig IG) · $(probe_detail "$fam" direct legal "$(t '法律页' 'legal')") / $(t '本地' 'local') $(probe_detail "$fam" local ig IG) · $(probe_detail "$fam" local legal "$(t '法律页' 'legal')")"
     elif [ "$direct_mode" = "proxy" ]; then
-      g_detail="代理出口 $(probe_detail "$fam" local google YouTube)"
-      m_detail="代理出口 $(probe_detail "$fam" local ig IG) · $(probe_detail "$fam" local legal 法律页)"
+      g_detail="$(t '代理出口' 'proxy exit') $(probe_detail "$fam" local google YouTube)"
+      m_detail="$(t '代理出口' 'proxy exit') $(probe_detail "$fam" local ig IG) · $(probe_detail "$fam" local legal "$(t '法律页' 'legal')")"
     else
-      g_detail="本地 $(probe_detail "$fam" local google YouTube)"
-      m_detail="本地 $(probe_detail "$fam" local ig IG) · $(probe_detail "$fam" local legal 法律页)"
+      g_detail="$(t '本地' 'local') $(probe_detail "$fam" local google YouTube)"
+      m_detail="$(t '本地' 'local') $(probe_detail "$fam" local ig IG) · $(probe_detail "$fam" local legal "$(t '法律页' 'legal')")"
     fi
 
     printf '  Google  %s  %s%s%s\n' "$g_line" "$C_DIM" "$g_detail" "$C_OFF"
     printf '  Meta    %s  %s%s%s\n' "$m_line" "$C_DIM" "$m_detail" "$C_OFF"
     if [ -n "$dns_note" ]; then
-      printf '  %s提示：%s%s\n' "$C_YELLOW" "$dns_note" "$C_OFF"
+      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" "$dns_note" "$C_OFF"
     fi
     if [ "$g_state" = "unknown" ] && [ "$g_basis" = "local" ] && [ -n "$g_region" ]; then
-      printf '  %s提示：Google 直连没测出，本地显示 %s 可能是 DNS 解锁掩盖，不能确认本机 IP 未送中%s\n' \
-        "$C_YELLOW" "$g_region" "$C_OFF"
+      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" \
+        "$(printf "$(t 'Google 直连没测出，本地显示 %s 可能是 DNS 解锁掩盖，不能确认本机 IP 未送中' 'Google direct probe failed; local %s may be a DNS-unlock exit, so this IP is not confirmed clean')" "$g_region")" "$C_OFF"
     fi
     if [ "$m_state" = "unknown" ] && [ "$m_basis" = "local" ] && [ -n "$m_region" ]; then
-      printf '  %s提示：Meta 直连没测出，本地显示 %s 可能是 DNS 解锁掩盖，不能确认本机 IP 未送中%s\n' \
-        "$C_YELLOW" "$m_region" "$C_OFF"
+      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" \
+        "$(printf "$(t 'Meta 直连没测出，本地显示 %s 可能是 DNS 解锁掩盖，不能确认本机 IP 未送中' 'Meta direct probe failed; local %s may be a DNS-unlock exit, so this IP is not confirmed clean')" "$m_region")" "$C_OFF"
+    fi
+    if [ "$g_state" = "ok" ] && [ "$g_default_suspected" = "1" ]; then
+      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" \
+        "$(printf "$(t 'YouTube 显示 US 与 Cloudflare 判定 %s 不一致，US 可能是页面默认地区；没显示 CN，所以未送中，但别把 US 当判定地区' 'YouTube shows US but Cloudflare places this IP in %s; US may be the page default. It is not CN, but do not treat US as the detected region')" "${cf_loc:-?}")" "$C_OFF"
+    fi
+    if [ "$m_inconsistent" = "1" ]; then
+      printf '  %s%s：%s%s\n' "$C_YELLOW" "$(t '提示' 'note')" \
+        "$(t 'Meta 两个探针地区不一致（见明细），结论按任一判 CN 即送中' 'the two Meta probes disagree on region (see detail); verdict treats any CN as CN')" "$C_OFF"
     fi
   done
 
@@ -547,14 +668,14 @@ main() {
   else
     printf '\n'
     if [ "$any_cn" = "1" ]; then
-      printf '%s结论：至少一家送中%s（耗时 %ss）\n' "$C_RED" "$C_OFF" "$elapsed"
+      printf '%s%s%s%s\n' "$C_RED" "$(t '结论：至少一家送中' 'Verdict: at least one of Google / Meta judges this IP as CN')" "$C_OFF" "$(t '耗时' 'took')" "$elapsed"
     elif [ "$any_unknown" = "1" ]; then
-      printf '%s结论：有项目没测出来，换个时间再跑一次%s（耗时 %ss）\n' "$C_YELLOW" "$C_OFF" "$elapsed"
+      printf '%s%s%s%s\n' "$C_YELLOW" "$(t '结论：有项目没测出来，换个时间再跑一次' 'Verdict: something could not be determined, try again later')" "$C_OFF" "$(t '耗时' 'took')" "$elapsed"
     else
-      printf '%s结论：Google 与 Meta 均未送中%s（耗时 %ss）\n' "$C_GREEN" "$C_OFF" "$elapsed"
+      printf '%s%s%s%s\n' "$C_GREEN" "$(t '结论：Google 与 Meta 均未送中' 'Verdict: neither Google nor Meta judges this IP as CN')" "$C_OFF" "$(t '耗时' 'took')" "$elapsed"
     fi
     if [ "$direct_mode" = "unsupported" ]; then
-      printf '%scurl 不支持 --doh-url，这次只测了本地通道；装新版 curl 可做直连对照%s\n' "$C_DIM" "$C_OFF"
+      printf '%s%s%s\n' "$C_DIM" "$(t 'curl 不支持 --doh-url，这次只测了本地通道；装新版 curl 可做直连对照' 'curl lacks --doh-url, so only the local channel ran; a newer curl enables the direct comparison')" "$C_OFF"
     fi
   fi
 
