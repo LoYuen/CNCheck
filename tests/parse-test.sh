@@ -82,5 +82,21 @@ check "m direct fail, local ok = unknown" "unknown|US|local" "$(assess_meta '' '
 check "m proxy CN" "cn|CN|local" "$(assess_meta '' '' CN US proxy)"
 check "m all fail" "unknown||none" "$(assess_meta '' '' '' '' attempted)"
 
+# 1.1.0：IP 打码 / US 默认值疑似 / Meta 探针不一致
+check "mask v4" "203.0.*.*" "$(mask_ip 203.0.113.10)"
+check "mask v6" "2400:8d60::*" "$(mask_ip 2400:8d60:3::13dc:2b4a)"
+check "mask v6 full" "2a05:8907::*" "$(mask_ip 2a05:8907:20:0:0:0:0:116)"
+printf '<html>Premium is not available in your country "contentRegion":"US"</html>' > "$T/yt6"
+check "premium unavailable" "1" "$(google_premium_unavailable "$T/yt6")"
+check "premium available" "0" "$(google_premium_unavailable "$T/yt1")"
+check "us default by unavailable" "1" "$(google_default_suspected US US 1)"
+check "us default by cf mismatch" "1" "$(google_default_suspected US AT 0)"
+check "us real" "0" "$(google_default_suspected US US 0)"
+check "us cf unknown" "0" "$(google_default_suspected US '' 0)"
+check "non-us not suspect" "0" "$(google_default_suspected SG US 1)"
+check "meta inconsistent" "1" "$(meta_probes_inconsistent CN SG)"
+check "meta consistent" "0" "$(meta_probes_inconsistent SG SG)"
+check "meta one missing" "0" "$(meta_probes_inconsistent CN '')"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]
