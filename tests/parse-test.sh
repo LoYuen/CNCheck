@@ -98,5 +98,12 @@ check "meta inconsistent" "1" "$(meta_probes_inconsistent CN SG)"
 check "meta consistent" "0" "$(meta_probes_inconsistent SG SG)"
 check "meta one missing" "0" "$(meta_probes_inconsistent CN '')"
 
+# 1.1.1：timeout 校验（0 = curl 不超时，必须拒绝）
+check "timeout 0 rejected" "1" "$(valid_timeout 0; echo $?)"
+check "timeout 00 rejected" "1" "$(valid_timeout 00; echo $?)"
+check "timeout 6 ok" "0" "$(valid_timeout 6; echo $?)"
+check "timeout abc rejected" "1" "$(valid_timeout abc; echo $?)"
+check "timeout empty rejected" "1" "$(valid_timeout ''; echo $?)"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]
