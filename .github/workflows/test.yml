@@ -10,6 +10,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Syntax check
-        run: bash -n check.sh tests/parse-test.sh
+        run: bash -n check.sh tests/parse-test.sh tests/mock-test.sh
+      - name: ShellCheck
+        run: shellcheck -S warning check.sh tests/parse-test.sh tests/mock-test.sh
       - name: Parse tests
         run: bash tests/parse-test.sh
+      - name: Mock scenario tests
+        run: bash tests/mock-test.sh
