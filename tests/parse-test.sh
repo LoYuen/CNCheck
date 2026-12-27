@@ -105,5 +105,19 @@ check "timeout 6 ok" "0" "$(valid_timeout 6; echo $?)"
 check "timeout abc rejected" "1" "$(valid_timeout abc; echo $?)"
 check "timeout empty rejected" "1" "$(valid_timeout ''; echo $?)"
 
+# 1.1.2：二进制页面提取 / 法律页无 www / lang 容错 / timeout 上限
+printf 'a\0b "contentRegion":"CN" c' > "$T/ytbin"
+check "google binary page" "CN" "$(google_region_from_file "$T/ytbin")"
+printf 'HTTP/2 302\r\nlocation: https://meta.com/cn/legal/\r\n' > "$T/h7"
+check "legal no www" "CN" "$(legal_region_from_headers "$T/h7")"
+printf 'HTTP/2 302\r\nlocation: https://WWW.META.COM/SG/legal/\r\n' > "$T/h8"
+check "legal uppercase host" "SG" "$(legal_region_from_headers "$T/h8")"
+check "lang zh-CN" "zh" "$(normalize_lang zh-CN)"
+check "lang en_US" "en" "$(normalize_lang en_US)"
+check "lang fr kept" "fr" "$(normalize_lang fr)"
+check "timeout 60 ok" "0" "$(valid_timeout 60; echo $?)"
+check "timeout 61 rejected" "1" "$(valid_timeout 61; echo $?)"
+check "timeout huge rejected" "1" "$(valid_timeout 99999999999999999999; echo $?)"
+
 printf '%s passed, %s failed\n' "$PASS" "$FAIL"
 [ "$FAIL" = "0" ]
